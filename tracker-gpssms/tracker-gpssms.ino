@@ -1,40 +1,58 @@
 #include "BotleticsSIM7000.h"
-#include <SoftwareSerial.h>
 
 #define PWRKEY     6
 #define RST        7
-#define TX         10
-#define RX         11
 #define BUTTON_PIN 2
+#define GPS_LED    4
 
-#define SMS_NUMBER "+16198662782"  // Replace with destination number
+#define SMS_NUMBER "+16198662782"
+#define DEFAULT_LAT
 
-SoftwareSerial modemSS = SoftwareSerial(TX, RX);
+// Hardware Serial1: TX1=pin18, RX1=pin19
+// Pins 10 and 11 (shield default SoftwareSerial) are set INPUT (hi-Z) in
+// setup so they don't fight the jumper wires to Serial1.
 Botletics_modem_LTE modem = Botletics_modem_LTE();
 
 bool gpsFix = false;
 float lastLat = 0, lastLon = 0;
 
-volatile bool buttonPressed = false;
-
-void buttonISR() {
-  buttonPressed = true;
-}
-
 void flushModem() {
-  delay(100);
-  while (modemSS.available()) modemSS.read();
+  delay(20);
+  while (Serial1.available()) Serial1.read();
 }
 
-void restartGPS() {
+// Wait ms while draining modem and polling button. Returns true if button pressed.
+bool waitAndDrain(unsigned long ms) {
+  unsigned long until = millis() + ms;
+  while (millis() < until) {
+    while (Serial1.available()) Serial1.read();
+    if (digitalRead(BUTTON_PIN) == LOW) {
+      delay(50);
+      if (digitalRead(BUTTON_PIN) == LOW) return true;
+    }
+    delay(10);
+  }
+  return false;
+}
+
+void initModem() {
+  flushModem();
+  modem.sendCheckReply(F("AT+CREG=0"),  F("OK"));
+  modem.sendCheckReply(F("AT+CGREG=0"), F("OK"));
+  modem.sendCheckReply(F("AT+CEREG=0"), F("OK"));
+  flushModem();
   modem.enableGPS(false);
-  delay(500);
+  waitAndDrain(100);
   modem.enableGPS(true);
+  waitAndDrain(500);
+  modem.sendCheckReply(F("AT+CGNSURC=0"), F("OK"));
+  flushModem();
+  Serial.println(F("GPS on. Waiting for fix..."));
 }
 
 void sendLocationSMS() {
   if (!gpsFix) {
-    Serial.println(F("No GPS fix yet, can't send SMS."));
+    Serial.println(F("No GPS fix yet."));
     return;
   }
 
@@ -48,10 +66,9 @@ void sendLocationSMS() {
   char latStr[12], lonStr[12];
   dtostrf(lastLat, 9, 6, latStr);
   dtostrf(lastLon, 10, 6, lonStr);
-
   char body[100];
-  snprintf(body, sizeof(body), "GPS: %s,%s https://maps.google.com/maps?q=%s,%s",
-           latStr, lonStr, latStr, lonStr);
+  snprintf(body, sizeof(body), "Ruby needs help at https://maps.google.com/maps?q=%s,%s",
+           latStr, lonStr);
 
   Serial.println(F("Sending SMS..."));
   if (modem.sendSMS(SMS_NUMBER, body)) {
@@ -60,70 +77,95 @@ void sendLocationSMS() {
     Serial.println(F("SMS failed."));
   }
 
-  // SMS disrupts GPS — flush serial and cycle GPS to restore
   flushModem();
-  restartGPS();
-  Serial.println(F("GPS restarted after SMS."));
 }
 
 void setup() {
   Serial.begin(9600);
   Serial.println(F("GPS+SMS Tracker starting..."));
 
+  // Tri-state the shield's default SoftwareSerial pins so they don't
+  // interfere with the jumper wires running to Serial1 (pins 18/19).
+  pinMode(10, INPUT);
+  pinMode(11, INPUT);
+
+  pinMode(GPS_LED, OUTPUT);
+  digitalWrite(GPS_LED, LOW);
   pinMode(BUTTON_PIN, INPUT_PULLUP);
-  attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), buttonISR, FALLING);
   pinMode(RST, OUTPUT);
   digitalWrite(RST, HIGH);
 
   modem.powerOn(PWRKEY);
-  modemSS.begin(9600);
 
-  if (!modem.begin(modemSS)) {
-    Serial.println(F("Couldn't find SIM7000! Press reset after green PWR LED lights."));
-    while (1);
+  // SIM7000 factory default baud is 115200 — try that first.
+  // If the modem was previously saved at 9600, try that as fallback.
+  Serial1.begin(115200);
+  if (!modem.begin(Serial1)) {
+    Serial.println(F("Not found at 115200, trying 9600..."));
+    Serial1.end();
+    Serial1.begin(9600);
+    if (!modem.begin(Serial1)) {
+      Serial.println(F("Couldn't find SIM7000! Press reset after green PWR LED lights."));
+      while (1);
+    }
+    // Save 115200 into modem NVM for next boot
+    modem.setBaudrate(115200);
+    Serial1.end();
+    Serial1.begin(115200);
+    modem.begin(Serial1);
   }
   Serial.println(F("SIM7000 found."));
-
-  flushModem();
-
-  restartGPS();
-  Serial.println(F("GPS on. Waiting for fix..."));
+  initModem();
 }
 
 void loop() {
-  // Diagnostic: raw pin state every loop
-  Serial.print(F("PIN2=")); Serial.print(digitalRead(BUTTON_PIN));
-  Serial.print(F(" ISR_flag=")); Serial.println(buttonPressed);
+  static uint8_t commsFailCount = 0;
 
-  // Button check — ISR flag OR direct pin read as fallback
-  if (buttonPressed || digitalRead(BUTTON_PIN) == LOW) {
-    Serial.println(F(">>> Button event detected"));
-    buttonPressed = false;
-    delay(50);  // debounce
-    int pinState = digitalRead(BUTTON_PIN);
-    Serial.print(F(">>> Pin after debounce: ")); Serial.println(pinState);
-    if (pinState == LOW) {
-      sendLocationSMS();
-      while (digitalRead(BUTTON_PIN) == LOW);  // wait for release
-      Serial.println(F(">>> Button released"));
-    } else {
-      Serial.println(F(">>> Debounce rejected (noise/bounce)"));
+  flushModem();
+  int8_t gpsStatus = modem.GPSstatus();
+  Serial.print(F("GPS status: ")); Serial.println(gpsStatus);
+
+  digitalWrite(GPS_LED, gpsStatus >= 2 ? HIGH : LOW);
+
+  if (gpsStatus < 0) {
+    commsFailCount++;
+    Serial.print(F("No modem response (fail #")); Serial.print(commsFailCount); Serial.println(F(")"));
+    if (commsFailCount >= 3) {
+      Serial.println(F("Modem unresponsive — re-initialising"));
+      commsFailCount = 0;
+      if (!modem.begin(Serial1)) {
+        Serial.println(F("Modem lost — halting"));
+        while (1);
+      }
+      Serial.println(F("Modem re-initialised"));
+      initModem();
+    }
+  } else if (gpsStatus == 0) {
+    commsFailCount = 0;
+    Serial.println(F("GPS engine off — re-enabling"));
+    modem.enableGPS(true);
+    waitAndDrain(500);
+    modem.sendCheckReply(F("AT+CGNSURC=0"), F("OK"));
+  } else if (gpsStatus == 1) {
+    commsFailCount = 0;
+    Serial.println(F("Waiting for GPS fix..."));
+  } else {
+    commsFailCount = 0;
+    float lat, lon, speed, heading, altitude;
+    if (modem.getGPS(&lat, &lon, &speed, &heading, &altitude)) {
+      gpsFix = true;
+      lastLat = lat;
+      lastLon = lon;
+      Serial.println(F("---------------------------"));
+      Serial.print(F("Lat: ")); Serial.println(lat, 6);
+      Serial.print(F("Lon: ")); Serial.println(lon, 6);
+      Serial.print(F("Map: https://maps.google.com/maps?q="));
+      Serial.print(lat, 6); Serial.print(F(",")); Serial.println(lon, 6);
     }
   }
 
-  float lat, lon, speed, heading, altitude;
-  if (modem.getGPS(&lat, &lon, &speed, &heading, &altitude)) {
-    gpsFix = true;
-    lastLat = lat;
-    lastLon = lon;
-    Serial.println(F("---------------------------"));
-    Serial.print(F("Lat: ")); Serial.println(lat, 6);
-    Serial.print(F("Lon: ")); Serial.println(lon, 6);
-    Serial.print(F("Map: https://maps.google.com/maps?q="));
-    Serial.print(lat, 6); Serial.print(F(",")); Serial.println(lon, 6);
-  } else {
-    Serial.println(F("Waiting for GPS fix..."));
+  if (waitAndDrain(5000)) {
+    while (digitalRead(BUTTON_PIN) == LOW);
+    sendLocationSMS();
   }
-
-  delay(5000);
 }
