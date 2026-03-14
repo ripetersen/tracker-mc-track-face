@@ -6,7 +6,8 @@
 #define GPS_LED    4
 
 #define SMS_NUMBER "+16198662782"
-#define DEFAULT_LAT
+#define DEFAULT_LAT 32.773831
+#define DEFAULT_LON 117.069481
 
 // Hardware Serial1: TX1=pin18, RX1=pin19
 // Pins 10 and 11 (shield default SoftwareSerial) are set INPUT (hi-Z) in
@@ -51,21 +52,19 @@ void initModem() {
 }
 
 void sendLocationSMS() {
-  if (!gpsFix) {
-    Serial.println(F("No GPS fix yet."));
-    return;
-  }
+  float sendLat = gpsFix ? lastLat : DEFAULT_LAT;
+  float sendLon = gpsFix ? lastLon : DEFAULT_LON;
+  if (!gpsFix) Serial.println(F("No GPS fix — using default location."));
 
   uint8_t net = modem.getNetworkStatus();
   Serial.print(F("Network: ")); Serial.println(net);
   if (net != 1 && net != 5) {
-    Serial.println(F("Not registered, skipping SMS."));
-    return;
+    Serial.println(F("Not registered — attempting SMS anyway"));
   }
 
   char latStr[12], lonStr[12];
-  dtostrf(lastLat, 9, 6, latStr);
-  dtostrf(lastLon, 10, 6, lonStr);
+  dtostrf(sendLat, 9, 6, latStr);
+  dtostrf(sendLon, 10, 6, lonStr);
   char body[100];
   snprintf(body, sizeof(body), "Ruby needs help at https://maps.google.com/maps?q=%s,%s",
            latStr, lonStr);
@@ -144,7 +143,7 @@ void loop() {
     commsFailCount = 0;
     Serial.println(F("GPS engine off — re-enabling"));
     modem.enableGPS(true);
-    waitAndDrain(500);
+    delay(500);  // plain delay — button handled by waitAndDrain(5000) below
     modem.sendCheckReply(F("AT+CGNSURC=0"), F("OK"));
   } else if (gpsStatus == 1) {
     commsFailCount = 0;
